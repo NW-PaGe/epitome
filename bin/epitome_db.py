@@ -13,6 +13,7 @@ are carried over unchanged in behavior.
 from __future__ import annotations
 
 import argparse
+import csv
 import gzip
 import hashlib
 import io
@@ -23,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator, Optional
@@ -71,7 +72,10 @@ CREATE TABLE IF NOT EXISTS membership (      -- which taxon query returned which
     taxon VARCHAR, accession VARCHAR, last_seen TIMESTAMP,
     PRIMARY KEY (taxon, accession)
 );
-CREATE TABLE IF NOT EXISTS taxa (taxid VARCHAR PRIMARY KEY, name VARCHAR);
+CREATE TABLE IF NOT EXISTS taxa (
+    taxid VARCHAR PRIMARY KEY, name VARCHAR);
+CREATE TABLE IF NOT EXISTS panel (
+    taxon VARCHAR PRIMARY KEY, segmented BOOLEAN, updated TIMESTAMP);
 CREATE TABLE IF NOT EXISTS sync_log (
     run_id BIGINT, taxon VARCHAR, mode VARCHAR, scope VARCHAR,
     started TIMESTAMP, finished TIMESTAMP, updated_since VARCHAR,
@@ -284,6 +288,46 @@ def fetch_subtypes(con, chunk: int = 200) -> int:
 # ---------------------------------------------------------------------------
 # Ingest
 # ---------------------------------------------------------------------------
+def flatten(obj, prefix=""):
+    """Flatten nested dicts to {dotted.path: value}; lists and scalars are leaves."""
+    out = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            out.update(flatten(v, f"{prefix}.{k}" if prefix else k))
+    else:
+        out[prefix] = obj
+    return out
+
+
+def diff_reports(old_json: str, new_json: str) -> list[tuple[str, str, str]]:
+    """Return [(field_path, old_value, new_value)] for fields that differ."""
+    old, new = flatten(json.loads(old_json)), flatten(json.loads(new_json))
+    diffs = []
+    for path in sorted(set(old) | set(new)):
+        o, n = old.get(path), new.get(path)
+        if o != n:
+            diffs.append((path, json.dumps(o)[:3000], json.dumps(n)[:3000]))
+    return diffs
+
+
+def record_changes(con, taxon: str, run_started: datetime) -> None:
+    """For records whose report changed, store which fields differ (change_log)
+    and log a per-field summary. Must run before the upsert overwrites the old report."""
+    con.execute("""CREATE TABLE IF NOT EXISTS change_log (
+        run_started TIMESTAMP, taxon VARCHAR, accession VARCHAR,
+        field VARCHAR, old_value VARCHAR, new_value VARCHAR)""")
+    rows = con.execute(
+        "SELECT s.accession, r.report::VARCHAR, s.report FROM stage s "
+        "JOIN records r ON r.accession = s.accession "
+        "WHERE r.report_sha <> s.report_sha").fetchall()
+    log_rows = []
+    for acc, old_rep, new_rep in rows:
+        for path, o, n in diff_reports(old_rep, new_rep):
+            log_rows.append((run_started, taxon, acc, path, o, n))
+    if log_rows:
+        con.executemany("INSERT INTO change_log VALUES (?, ?, ?, ?, ?, ?)", log_rows)
+    for path, n in Counter(r[3] for r in log_rows).most_common(15):
+        LOG.info("  changed field %-40s %d records", path, n)
 
 def ingest_zip(con, taxon: str, zip_path: Path, taxonomy: list[dict],
                run_started: datetime) -> dict:
@@ -323,6 +367,8 @@ def ingest_zip(con, taxon: str, zip_path: Path, taxonomy: list[dict],
         n_changed = con.execute(
             "SELECT count(*) FROM stage s JOIN records r ON r.accession = s.accession "
             "WHERE r.report_sha <> s.report_sha").fetchone()[0]
+        if n_changed:
+            record_changes(con, taxon, run_started)
 
         con.execute(UPSERT_SQL, [run_started, run_started])
         con.execute(
@@ -390,7 +436,8 @@ def _log_run(con, taxon, mode, scope, started, since, counts, ver, success, erro
 
 
 def sync(con, taxon: str, force_full: bool = False, overlap_days: int = 3,
-         complete_only: bool = False, subtypes: bool = True, taxonomy_args: str = "") -> dict:
+         complete_only: bool = False, subtypes: bool = True,
+         taxonomy_args: str = "--rank species") -> dict:
     run_started = datetime.now(timezone.utc).replace(tzinfo=None)
     scope = f"complete_only={complete_only}"
     ver = datasets_version()
@@ -436,8 +483,61 @@ def sync(con, taxon: str, force_full: bool = False, overlap_days: int = 3,
     LOG.info("Sync done: %s", counts)
     return counts
 
-
 # ---------------------------------------------------------------------------
+# Panel (many taxa)
+# ---------------------------------------------------------------------------
+
+TRUE_WORDS = {"true", "t", "yes", "y", "1"}
+
+
+def read_samplesheet(path: str) -> list[dict]:
+    """Read the EPITOME samplesheet: columns `taxon` and (optionally) `segmented`."""
+    rows: list[dict] = []
+    seen: set[str] = set()
+    with open(path, newline="", encoding="utf-8-sig") as fh:
+        reader = csv.DictReader(fh)
+        fields = {(f or "").strip().lower(): f for f in (reader.fieldnames or [])}
+        if "taxon" not in fields:
+            raise ValueError(f"{path}: samplesheet needs a 'taxon' column")
+        for r in reader:
+            taxon = (r.get(fields["taxon"]) or "").strip()
+            if not taxon:
+                continue
+            if taxon in seen:
+                LOG.warning("Taxon '%s' listed more than once; using the first row", taxon)
+                continue
+            seen.add(taxon)
+            seg = (r.get(fields["segmented"]) or "") if "segmented" in fields else ""
+            rows.append({"taxon": taxon, "segmented": seg.strip().lower() in TRUE_WORDS})
+    return rows
+
+
+def sync_panel(con, samplesheet: str, **sync_kwargs) -> int:
+    """Sync every taxon in the samplesheet, one after another. Returns the number that failed."""
+    panel = read_samplesheet(samplesheet)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    con.executemany(
+        "INSERT INTO panel VALUES (?, ?, ?) ON CONFLICT (taxon) "
+        "DO UPDATE SET segmented = excluded.segmented, updated = excluded.updated",
+        [(p["taxon"], p["segmented"], now) for p in panel])
+    LOG.info("Panel: %d taxa from %s", len(panel), samplesheet)
+
+    results = []
+    for p in panel:
+        try:
+            counts = sync(con, p["taxon"], **sync_kwargs)
+            results.append((p["taxon"], "ok", counts))
+        except Exception as e:  # keep going: one bad taxon must not stop the rest
+            LOG.error("Sync failed for '%s': %s", p["taxon"], e)
+            results.append((p["taxon"], "FAILED", {}))
+
+    LOG.info("%-30s %-7s %8s %8s %8s %8s", "taxon", "status", "pulled", "new", "changed", "removed")
+    for taxon, status, c in results:
+        LOG.info("%-30s %-7s %8s %8s %8s %8s", taxon[:30], status, c.get("n_pull", "-"),
+                 c.get("n_new", "-"), c.get("n_changed", "-"), c.get("n_removed", "-"))
+    return sum(1 for _, status, _ in results if status != "ok")
+# --------------------------------------------------------------
+# -------------
 # Build (DB -> same per-taxon files epitome_ncbi.py wrote)
 # ---------------------------------------------------------------------------
 
@@ -525,7 +625,14 @@ def main() -> None:
                    help="Pass --complete-only to datasets (off by default: NCBI 'complete' drops good assemblies)")
     s.add_argument("--no-subtypes", action="store_true")
     s.add_argument("--taxonomy-args", default="--rank species", help="Extra flags for `datasets summary taxonomy taxon`")
-
+    sp = sub.add_parser("sync-panel", help="Sync every taxon in a samplesheet (taxon,segmented)")
+    sp.add_argument("--db", required=True)
+    sp.add_argument("--samplesheet", required=True)
+    sp.add_argument("--full", action="store_true", help="Ignore watermarks; also detects removals")
+    sp.add_argument("--overlap-days", type=int, default=3)
+    sp.add_argument("--complete-only", action="store_true")
+    sp.add_argument("--no-subtypes", action="store_true")
+    sp.add_argument("--taxonomy-args", default="--rank species")
     b = sub.add_parser("build", help="Write {taxon}.json / .fa.gz from the DB")
     b.add_argument("--db", required=True)
     b.add_argument("--taxon", required=True)
@@ -539,6 +646,13 @@ def main() -> None:
             sync(con, args.taxon, force_full=args.full, overlap_days=args.overlap_days,
                  complete_only=args.complete_only, subtypes=not args.no_subtypes,
                  taxonomy_args=args.taxonomy_args)
+        elif args.cmd == "sync-panel":
+            failed = sync_panel(con, args.samplesheet, force_full=args.full,
+                                overlap_days=args.overlap_days, complete_only=args.complete_only,
+                                subtypes=not args.no_subtypes, taxonomy_args=args.taxonomy_args)
+            if failed:
+                LOG.error("%d taxa failed; see the log above", failed)
+                sys.exit(1)
         else:
             build(con, args.taxon, Path(args.out_dir), args.min_length)
     except Exception as e:
