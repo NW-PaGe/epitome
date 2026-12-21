@@ -19,6 +19,7 @@ import hashlib
 import io
 import json
 import logging
+from re import sub
 import shlex
 import subprocess
 import sys
@@ -81,6 +82,15 @@ CREATE TABLE IF NOT EXISTS sync_log (
     started TIMESTAMP, finished TIMESTAMP, updated_since VARCHAR,
     n_in_pull INTEGER, n_new INTEGER, n_changed INTEGER, n_removed INTEGER,
     datasets_version VARCHAR, success BOOLEAN, error VARCHAR
+);
+CREATE TABLE IF NOT EXISTS sketches (        -- MinHash sketches, computed once per sequence
+    accession VARCHAR,                       -- same versioned accession as in sequences
+    scope     VARCHAR,                       -- 'full', or a fixed window like '0-8000'
+    ksize     INTEGER,
+    scaled    INTEGER,
+    n_hashes  INTEGER,
+    hashes    UBIGINT[],                     -- the sketch itself: a list of 64-bit hash values
+    PRIMARY KEY (accession, scope, ksize, scaled)
 );
 """
 
@@ -394,10 +404,10 @@ def ingest_zip(con, taxon: str, zip_path: Path, taxonomy: list[dict],
                         need.discard(acc)
                         seq_batch.append((acc, seq))
                         if len(seq_batch) >= 2000:
-                            con.executemany("INSERT INTO sequences VALUES (?, ?)", seq_batch)
+                            con.executemany("INSERT INTO sequences (accession, sequence) VALUES (?, ?", seq_batch)
                             seq_batch.clear()
             if seq_batch:
-                con.executemany("INSERT INTO sequences VALUES (?, ?)", seq_batch)
+                con.executemany("INSERT INTO sequences (accession, sequence) VALUES (?, ?", seq_batch)
             if need:
                 LOG.warning("%d accessions had no FASTA record (e.g. %s)", len(need), sorted(need)[:3])
 
@@ -604,12 +614,65 @@ def build(con, taxon: str, out_dir: Path, min_length: int = 800) -> dict:
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+def sketch_sequence(seq: str, ksize: int, scaled: int, window_size: int) -> dict[str, list[int]]:
+    """Return {scope: sorted hash list}: one 'full' sketch plus one per fixed window."""
+    import sourmash  # imported here so sync/build don't need sourmash installed
 
+    def hashes_of(s: str) -> list[int]:
+        mh = sourmash.MinHash(n=0, ksize=ksize, scaled=scaled)
+        mh.add_sequence(s, force=True)   # force: skip k-mers containing N etc.
+        return sorted(mh.hashes)
+
+    out = {"full": hashes_of(seq)}
+    for start in range(0, len(seq), window_size):          # 0, 8000, 16000, ...
+        out[f"{start}-{start + window_size}"] = hashes_of(seq[start:start + window_size])
+    return out
+
+
+def sketch_taxon(con, taxon: str, ksize: int = 31, scaled: int = 100,
+                 window_size: int = 8000, batch: int = 500) -> dict:
+    """Sketch each unique sequence of a taxon once, identified by seq_sha."""
+    # Give every stored sequence its hash (only rows that don't have one yet)
+    con.execute("UPDATE sequences SET seq_sha = sha256(upper(sequence)) WHERE seq_sha IS NULL")
+
+    # One accession per unique sequence that still needs a sketch
+    
+    todo = con.execute("""
+        SELECT s.seq_sha, min(s.accession) AS accession
+        FROM sequences s
+        JOIN records r ON r.accession = s.accession
+        JOIN membership m ON m.accession = s.accession
+        WHERE m.taxon = ? AND r.status = 'current' AND s.seq_sha IS NOT NULL
+          AND s.seq_sha NOT IN (SELECT seq_sha FROM sketches
+                                WHERE scope = 'full' AND ksize = ? AND scaled = ?)
+        GROUP BY s.seq_sha
+        ORDER BY min(s.accession)
+    """, [taxon, ksize, scaled]).fetchall()
+    LOG.info("Sketching %d unique sequences for '%s' (k=%d, scaled=%d, window=%d)",
+             len(todo), taxon, ksize, scaled, window_size)
+
+    n_rows = 0
+    for i in range(0, len(todo), batch):
+        chunk = {acc: sha for sha, acc in todo[i:i + batch]}      # accession -> seq_sha
+        seqs = con.execute(
+            "SELECT accession, sequence FROM sequences WHERE accession IN (SELECT unnest(?))",
+            [list(chunk)]).fetchall()
+        rows = []
+        for acc, seq in seqs:
+            for scope, hashes in sketch_sequence(seq, ksize, scaled, window_size).items():
+                rows.append((chunk[acc], scope, ksize, scaled, len(hashes), hashes))
+        con.begin()
+        con.executemany(
+            "INSERT INTO sketches VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING", rows)
+        con.commit()
+        n_rows += len(rows)
+        LOG.info("  %d / %d unique sequences sketched", min(i + batch, len(todo)), len(todo))
+    return {"n_sequences": len(todo), "n_rows": n_rows}
 def connect(path: str):
     con = duckdb.connect(path)
     con.execute(SCHEMA)
+    con.execute("ALTER TABLE sequences ADD COLUMN IF NOT EXISTS seq_sha VARCHAR")
     return con
-
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -638,6 +701,12 @@ def main() -> None:
     b.add_argument("--taxon", required=True)
     b.add_argument("--out_dir", default=".")
     b.add_argument("--min-length", type=int, default=800)
+    k = sub.add_parser("sketch", help="Compute and store MinHash sketches for a taxon's sequences")
+    k.add_argument("--db", required=True)
+    k.add_argument("--taxon", required=True)
+    k.add_argument("--ksize", type=int, default=31)
+    k.add_argument("--scaled", type=int, default=100)
+    k.add_argument("--window-size", type=int, default=8000)
 
     args = p.parse_args()
     con = connect(args.db)
@@ -653,8 +722,11 @@ def main() -> None:
             if failed:
                 LOG.error("%d taxa failed; see the log above", failed)
                 sys.exit(1)
+        elif args.cmd == "sketch":
+            sketch_taxon(con, args.taxon, args.ksize, args.scaled, args.window_size)
         else:
             build(con, args.taxon, Path(args.out_dir), args.min_length)
+        
     except Exception as e:
         LOG.error("%s failed: %s", args.cmd, e)
         sys.exit(1)
